@@ -28,17 +28,17 @@ This repository is based on https://github.com/duckdb/extension-template, check 
 
 The following table shows which SQL operations are supported for each table format in the Hive Metastore extension:
 
-| Feature             | Parquet | Delta Lake              | Iceberg                 | CSV/Text             | Avro | ORC |
-| ------------------- | ------- | ----------------------- | ----------------------- | -------------------- | ---- | --- |
-| **SELECT** (Read)   | ✅      | ✅                      | ✅¹                     | ✅                   | ✅²  | ⚠️³ |
-| **INSERT**          | ✅⁴     | ⛔ Extension Limitation | ❌                      | ✅⁴                  | ❌   | ❌  |
-| **UPDATE**          | ⛔ Format Limitation | ⛔ Extension Limitation | ⛔ Extension Limitation | ⛔ Format Limitation | ⛔ Format Limitation | ⛔ Format Limitation |
-| **DELETE**          | ⛔ Format Limitation | ⛔ Extension Limitation | ⛔ Extension Limitation | ⛔ Format Limitation | ⛔ Format Limitation | ⛔ Format Limitation |
-| **CREATE TABLE AS** | ✅⁴     | ❌                      | ❌                      | ✅⁴                  | ❌   | ❌  |
-| **CREATE TABLE**    | ✅      | ⛔ Extension Limitation | ❌                      | ✅                   | ✅⁵  | ⚠️³ |
-| **COPY TO**         | ❌      | ❌                      | ❌                      | ❌                   | ❌   | ❌  |
-| **Partitioning**    | ✅      | ✅                      | ✅                      | ✅                   | ✅   | ⚠️³ |
-| **Complex Types**   | ✅      | ✅                      | ✅                      | ⛔ Format Limitation | ✅   | ⚠️³ |
+| Feature             | Parquet | Delta Lake              | Iceberg                 | CSV/Text             | Avro | ORC | Hudi |
+| ------------------- | ------- | ----------------------- | ----------------------- | -------------------- | ---- | --- | ---- |
+| **SELECT** (Read)   | ✅      | ✅                      | ✅¹                     | ✅                   | ✅²  | ⚠️³ | ✅ |
+| **INSERT**          | ✅⁴     | ⛔ Extension Limitation | ❌                      | ✅⁴                  | ❌   | ❌  | ❌ |
+| **UPDATE**          | ⛔ Format Limitation | ⛔ Extension Limitation | ⛔ Extension Limitation | ⛔ Format Limitation | ⛔ Format Limitation | ⛔ Format Limitation | ❌ |
+| **DELETE**          | ⛔ Format Limitation | ⛔ Extension Limitation | ⛔ Extension Limitation | ⛔ Format Limitation | ⛔ Format Limitation | ⛔ Format Limitation | ❌ |
+| **CREATE TABLE AS** | ✅⁴     | ❌                      | ❌                      | ✅⁴                  | ❌   | ❌  | ❌ |
+| **CREATE TABLE**    | ✅      | ⛔ Extension Limitation | ❌                      | ✅                   | ✅⁵  | ⚠️³ | ❌ |
+| **COPY TO**         | ❌      | ❌                      | ❌                      | ❌                   | ❌   | ❌  | ❌ |
+| **Partitioning**    | ✅      | ✅                      | ✅                      | ✅                   | ✅   | ⚠️³ | ✅ |
+| **Complex Types**   | ✅      | ✅                      | ✅                      | ⛔ Format Limitation | ✅   | ⚠️³ | ✅ |
 
 ### Legend
 
@@ -127,6 +127,19 @@ First, load the extension and any required format extensions:
 INSTALL hive_metastore FROM '<your-extension-repository>';
 LOAD hive_metastore;
 ```
+
+### Querying Hudi tables
+
+Load the Hudi community extension before querying Hudi tables registered in Hive Metastore.
+
+```sql
+INSTALL hudi FROM community;
+LOAD hudi;
+ATTACH 'thrift://localhost:9083' AS hms (TYPE hive_metastore);
+SELECT * FROM hms.analytics.events_mor_rt;
+```
+
+The metastore supplies the Hudi table location. The Hudi extension reads the timeline and determines which files to scan. Hive Sync registrations with the realtime input format include uncompacted log updates and deletes. Registrations with the read-optimized input format read base files. Hudi support is read-only. Configure object-store access as described in the [Hudi extension documentation](https://duckdb.org/community_extensions/extensions/hudi).
 
 ### Connecting to Hive Metastore
 
