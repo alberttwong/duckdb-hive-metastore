@@ -22,6 +22,7 @@
 #include "duckdb/execution/operator/persistent/physical_copy_to_file.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
+#include "duckdb/planner/binder.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/planner/parsed_data/bound_create_table_info.hpp"
 #include "hms_constants.hpp"
@@ -51,7 +52,7 @@ optional_ptr<CatalogEntry> HMSCatalog::CreateSchema(CatalogTransaction transacti
 	if (info.on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT) {
 		DropInfo try_drop;
 		try_drop.type = CatalogType::SCHEMA_ENTRY;
-		try_drop.name = info.schema;
+		try_drop.SetQualifiedName(GetName(), Identifier(), info.SchemaName());
 		try_drop.if_not_found = OnEntryNotFound::RETURN_NULL;
 		try_drop.cascade = false;
 		schemas.DropEntry(transaction.GetContext(), try_drop);
@@ -77,7 +78,7 @@ optional_ptr<SchemaCatalogEntry> HMSCatalog::LookupSchema(CatalogTransaction tra
 			    "specify a DEFAULT_SCHEMA on ATTACH: `ATTACH '..' (TYPE hive_metastore, DEFAULT_SCHEMA 'my_schema')`",
 			    GetName());
 		}
-		return GetSchema(transaction, default_schema, if_not_found);
+		return GetSchema(transaction, Identifier(default_schema), if_not_found);
 	}
 	auto entry = schemas.GetEntry(transaction.GetContext(), schema_lookup.GetEntryName());
 	if (!entry) {
@@ -97,8 +98,8 @@ string HMSCatalog::GetDBPath() {
 	return internal_name;
 }
 
-string HMSCatalog::GetDefaultSchema() const {
-	return default_schema;
+optional<Identifier> HMSCatalog::GetDefaultSchema() const {
+	return Identifier(default_schema);
 }
 
 DatabaseSize HMSCatalog::GetDatabaseSize(ClientContext &context) {
@@ -180,27 +181,24 @@ ErrorData HMSCatalog::SupportsCreateTable(BoundCreateTableInfo &info) {
 		Value val;
 		auto *expr = opt.second.get();
 		if (expr->GetExpressionType() == ExpressionType::VALUE_CONSTANT) {
-			val = expr->Cast<ConstantExpression>().value;
+			val = expr->Cast<ConstantExpression>().GetLiteral().ToValue();
 		} else if (expr->GetExpressionType() == ExpressionType::OPERATOR_CAST) {
 			auto &cast_expr = expr->Cast<CastExpression>();
-			if (!cast_expr.child || cast_expr.child->GetExpressionType() != ExpressionType::VALUE_CONSTANT) {
+			if (cast_expr.Child().GetExpressionType() != ExpressionType::VALUE_CONSTANT) {
 				return ErrorData(
 				    ExceptionType::BINDER,
 				    StringUtil::Format("CREATE TABLE option '%s' must be a constant string literal", opt.first));
 			}
-			auto &inner = cast_expr.child->Cast<ConstantExpression>();
+			auto &inner = cast_expr.Child().Cast<ConstantExpression>();
 			// Fold the cast where DuckDB has a registered implementation (covers numeric →
 			// numeric, VARCHAR → BOOLEAN for `true`/`t`/`false`/`f` via the postgres grammar,
 			// etc). The stored tag is the post-cast form (e.g. "true"/"false" for BOOLEAN).
 			// When the cast has no implementation, fall back to the inner constant; HMS
 			// treats tags as opaque strings so storing the raw value is still meaningful.
-			Value casted;
-			string cast_err;
-			if (inner.value.DefaultTryCastAs(cast_expr.cast_type, casted, &cast_err)) {
-				val = std::move(casted);
-			} else {
-				val = inner.value;
-			}
+			auto value = inner.GetLiteral().ToValue();
+			auto type = TransformStringToLogicalTypeId(cast_expr.TargetType().ToString());
+			auto casted = value.DefaultTryCastAs(LogicalType(type));
+			val = casted ? std::move(*casted) : std::move(value);
 		} else {
 			return ErrorData(
 			    ExceptionType::BINDER,
@@ -254,14 +252,16 @@ static PhysicalOperator &PlanHMSWrite(ClientContext &context, PhysicalPlanGenera
 
 	auto format_result = hms::FormatDetector::Detect(*hms_table.table_data);
 	string format_name;
-	if (format_result.format == hms::TableFormat::PARQUET) {
+	if (format_result.IsHudi()) {
+		format_name = hms::format::HUDI;
+	} else if (format_result.format == hms::TableFormat::PARQUET) {
 		format_name = hms::format::PARQUET;
 	} else if (format_result.format == hms::TableFormat::CSV) {
 		format_name = hms::format::CSV;
 	} else {
 		throw NotImplementedException(
 		    "INSERT is not yet supported for the storage format of HMS table '%s' (input_format=%s, serde=%s). Only "
-		    "non-partitioned Parquet and CSV are currently writable.",
+		    "non-partitioned Parquet, CSV and Hudi tables are currently writable.",
 		    hms_table.name, hms_table.table_data->input_format, hms_table.table_data->serialization_lib);
 	}
 
@@ -270,17 +270,22 @@ static PhysicalOperator &PlanHMSWrite(ClientContext &context, PhysicalPlanGenera
 	// extension isn't loaded, which is the right user signal.
 	CatalogEntryRetriever entry_retriever {context};
 	auto &system_catalog = Catalog::GetSystemCatalog(context);
-	auto entry =
-	    system_catalog.GetEntry(entry_retriever, DEFAULT_SCHEMA, {CatalogType::COPY_FUNCTION_ENTRY, format_name},
-	                            OnEntryNotFound::THROW_EXCEPTION);
+	auto entry = system_catalog.GetEntry(
+	    entry_retriever,
+	    EntryLookupInfo(CatalogType::COPY_FUNCTION_ENTRY,
+	                    QualifiedName(system_catalog.GetName(), Identifier::DefaultSchema(), Identifier(format_name))),
+	    format_result.IsHudi() ? OnEntryNotFound::RETURN_NULL : OnEntryNotFound::THROW_EXCEPTION);
+	if (!entry) {
+		throw NotImplementedException("Writing Hudi tables requires a write-enabled Hudi extension");
+	}
 	auto &copy_function_entry = entry->Cast<CopyFunctionCatalogEntry>();
 	CopyFunction function = copy_function_entry.function;
 	if (!function.copy_to_bind) {
-		throw NotImplementedException("COPY function '%s' does not support writing", format_name);
+		throw NotImplementedException("COPY function '%s' does not support catalog writes", format_name);
 	}
 
 	// Collect column names and types from the table definition (physical columns only).
-	vector<string> column_names;
+	vector<Identifier> column_names;
 	vector<LogicalType> column_types;
 	auto &columns = hms_table.GetColumns();
 	for (auto &col : columns.Physical()) {
@@ -301,14 +306,26 @@ static PhysicalOperator &PlanHMSWrite(ClientContext &context, PhysicalPlanGenera
 	}
 	CopyFunctionBindInput bind_input(*copy_info, function.function_info);
 	bind_input.file_extension = function.extension;
-	auto bind_data = function.copy_to_bind(context, bind_input, column_names, column_types);
-
 	// Cloud schemes (s3a, oss, cos, cosn) are rewritten to s3:// so DuckDB's httpfs can write.
 	string write_dir = hms::PathUtils::RewriteS3CompatibleScheme(hms_table.table_data->storage_location);
 
 	// UUID-suffixed filename — avoids collisions across concurrent INSERTs into the same table.
 	string filename = "data_" + UUID::ToString(UUID::GenerateRandomUUID()) + "." + function.extension;
 	string file_path = JoinDirAndFile(write_dir, filename);
+	if (format_result.IsHudi()) {
+		auto path = hms::PathUtils::NormalizeScanPath(hms_table.table_data->storage_location, *hms_table.table_data,
+		                                              format_result);
+		if (path.needs_s3_config) {
+			throw BinderException("Writing Hudi through HMS requires a table location with a scoped S3 secret");
+		}
+		file_path = path.scan_path;
+		copy_info->file_path = file_path;
+		// Hive Sync uses the base-file input format for both CoW and MoR
+		// read-optimized registrations. The writer checks the actual layout.
+		copy_info->options["hms_copy_on_write_only"] = {
+		    Value::BOOLEAN(hms_table.table_data->input_format == hms::storage_format::HUDI_PARQUET_INPUT)};
+	}
+	auto bind_data = function.copy_to_bind(context, bind_input, column_names, column_types);
 
 	auto &copy_op =
 	    planner.Make<PhysicalCopyToFile>(output_types, function, std::move(bind_data), estimated_cardinality);
@@ -318,9 +335,11 @@ static PhysicalOperator &PlanHMSWrite(ClientContext &context, PhysicalPlanGenera
 	cast_copy.overwrite_mode = CopyOverwriteMode::COPY_ERROR_ON_CONFLICT;
 	cast_copy.file_extension = function.extension;
 	cast_copy.per_thread_output = false;
-	cast_copy.rotate = false;
 	cast_copy.return_type = CopyFunctionReturnType::CHANGED_ROWS;
 	cast_copy.partition_output = false;
+	if (format_result.IsHudi()) {
+		cast_copy.batch_size = STANDARD_VECTOR_SIZE;
+	}
 	cast_copy.write_partition_columns = false;
 	cast_copy.names = column_names;
 	cast_copy.expected_types = column_types;
@@ -391,7 +410,7 @@ PhysicalOperator &HMSCatalog::PlanCreateTableAs(ClientContext &context, Physical
 	auto transaction = GetCatalogTransaction(context);
 	auto created_entry = CreateTable(transaction, op.schema, *op.info);
 	if (!created_entry) {
-		throw IOException("CREATE TABLE AS: failed to register table '%s' in the Hive Metastore", base.table);
+		throw IOException("CREATE TABLE AS: failed to register table '%s' in the Hive Metastore", base.GetTableName());
 	}
 	auto &hms_table = created_entry->Cast<HMSTableEntry>();
 	return PlanHMSWrite(context, planner, hms_table, plan, op.types, op.estimated_cardinality);

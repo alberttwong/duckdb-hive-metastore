@@ -31,7 +31,7 @@ The following table shows which SQL operations are supported for each table form
 | Feature             | Parquet | Delta Lake              | Iceberg                 | CSV/Text             | Avro | ORC | Hudi |
 | ------------------- | ------- | ----------------------- | ----------------------- | -------------------- | ---- | --- | ---- |
 | **SELECT** (Read)   | ✅      | ✅                      | ✅¹                     | ✅                   | ✅²  | ⚠️³ | ✅ |
-| **INSERT**          | ✅⁴     | ⛔ Extension Limitation | ❌                      | ✅⁴                  | ❌   | ❌  | ❌ |
+| **INSERT**          | ✅⁴     | ⛔ Extension Limitation | ❌                      | ✅⁴                  | ❌   | ❌  | ⚠️ |
 | **UPDATE**          | ⛔ Format Limitation | ⛔ Extension Limitation | ⛔ Extension Limitation | ⛔ Format Limitation | ⛔ Format Limitation | ⛔ Format Limitation | ❌ |
 | **DELETE**          | ⛔ Format Limitation | ⛔ Extension Limitation | ⛔ Extension Limitation | ⛔ Format Limitation | ⛔ Format Limitation | ⛔ Format Limitation | ❌ |
 | **CREATE TABLE AS** | ✅⁴     | ❌                      | ❌                      | ✅⁴                  | ❌   | ❌  | ❌ |
@@ -139,7 +139,18 @@ ATTACH 'thrift://localhost:9083' AS hms (TYPE hive_metastore);
 SELECT * FROM hms.analytics.events_mor_rt;
 ```
 
-The metastore supplies the Hudi table location. The Hudi extension reads the timeline and determines which files to scan. Hive Sync registrations with the realtime input format include uncompacted log updates and deletes. Registrations with the read-optimized input format read base files. Hudi support is read-only. Configure object-store access as described in the [Hudi extension documentation](https://duckdb.org/community_extensions/extensions/hudi).
+The metastore supplies the Hudi table location. The Hudi extension reads the timeline and determines which files to scan. Hive Sync registrations with the realtime input format include uncompacted log updates and deletes. Registrations with the read-optimized input format read base files. Configure object-store access as described in the [Hudi extension documentation](https://duckdb.org/community_extensions/extensions/hudi).
+
+### Appending to registered Hudi tables
+
+With DuckDB 2.0.1 and a [write-enabled Hudi extension](https://github.com/alitrack/duckdb-hudi/pull/36), append rows to an existing nonpartitioned Hudi table by its HMS name. For S3-compatible storage, configure a DuckDB S3 secret with write access to the table location.
+
+```sql
+INSERT INTO hms.analytics.events_cow (id, label, ts) VALUES (42, 'new', 100);
+INSERT INTO hms.analytics.events_mor_rt (id, label, ts) VALUES (42, 'new', 100);
+```
+
+List the data columns explicitly so Hudi can generate its `_hoodie_*` metadata. The Hudi writer commits each nonempty INSERT directly to the table, and reads through the HMS name pick up the committed snapshot. A Merge-on-Read read-optimized alias is read-only. Hudi writes through HMS currently support append-only INSERT in autocommit mode within the Hudi writer's limits.
 
 ### Connecting to Hive Metastore
 
@@ -285,8 +296,7 @@ first 32 partitions and the table's partition count. When the scan starts, after
 DuckDB hands the join keys to the scan, as a list (up to `dynamic_or_filter_threshold` rows on the other side, 50 by
 default) or else as the range between the smallest and the largest key. The partitions are then selected from those
 keys the same way as from a filter in the query: by the metastore, or on the partition names, or among the partitions
-a filter in the query already selected. Only the selected partitions are listed and read. `EXPLAIN ANALYZE` shows
-`HMS Partitions: N (method, dynamic)`, and the debug log line ends with `dynamic=1`.
+a filter in the query already selected. Only the selected partitions are listed and read. The runtime debug log reports the selection method and partition count with `dynamic=1`.
 
 The join keys come from DuckDB's own join filter pushdown, so they reach a scan when DuckDB pushes them:
 

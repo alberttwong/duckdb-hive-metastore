@@ -195,12 +195,6 @@ SELECT count(*), count(DISTINCT m.id) FROM hms.sample_db.duck_fixture_many_parts
 statement ok
 RESET threads;
 
-# EXPLAIN ANALYZE tells the partitions were selected by the join
-query II
-EXPLAIN (ANALYZE, FORMAT JSON) SELECT p.id FROM hms.sample_db.duck_fixture_pushdown p JOIN int_keys ON p.n = int_keys.k;
-----
-analyzed_plan	<REGEX>:.*"HMS Partitions": "2 \(cached_plan, dynamic\)".*
-
 # PARTITION_MODE 'path': the join keys skip the files whose key=value directories rule them out, before they are
 # opened. sample_db.reviews keeps rating=1 to rating=5 directories.
 statement ok

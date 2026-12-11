@@ -33,8 +33,3 @@ query IT
 SELECT id, label FROM hms.sample_db.events_mor_ro WHERE id = 1;
 ----
 1	original
-
-statement error
-INSERT INTO hms.sample_db.events_cow (id, label, ts) VALUES (10, 'no commit', 4);
-----
-Only non-partitioned Parquet and CSV are currently writable
