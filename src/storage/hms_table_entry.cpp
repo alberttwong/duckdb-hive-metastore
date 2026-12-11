@@ -320,8 +320,8 @@ bool HMSTableEntry::DiscoverDynamicSchema(ClientContext &context, Catalog &catal
 		vector<string> names;
 		TableFunctionRef empty_ref;
 
-		TableFunctionBindInput bind_input(inputs, param_map, return_types, names, nullptr, nullptr, scan_function,
-		                                  empty_ref);
+		TableFunctionBindInput bind_input(inputs, param_map, return_types, names, scan_function.function_info.get(),
+		                                  nullptr, scan_function, empty_ref);
 
 		auto bind_result = scan_function.bind(context, bind_input, return_types, names);
 
@@ -536,8 +536,8 @@ TableFunction HMSTableEntry::GetScanFunction(ClientContext &context, unique_ptr<
 	vector<string> names;
 	TableFunctionRef empty_ref;
 
-	TableFunctionBindInput bind_input(inputs, param_map, return_types, names, nullptr, nullptr, scan_function,
-	                                  empty_ref);
+	TableFunctionBindInput bind_input(inputs, param_map, return_types, names, scan_function.function_info.get(),
+	                                  nullptr, scan_function, empty_ref);
 
 	auto result = scan_function.bind(context, bind_input, return_types, names);
 	if (format_result.IsHudi()) {

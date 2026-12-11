@@ -1,17 +1,38 @@
 #!/usr/bin/env python3
 """Seed the opt-in Hive Metastore tests with Hudi v8 tables."""
 
-from seed_hive_data_spark import create_spark_session
+import os
+
+from pyspark.sql import SparkSession
 
 
 def main():
-    spark = create_spark_session()
-    spark.sql("CREATE DATABASE IF NOT EXISTS sample_db")
+    metastore = os.environ.get("HMS_URI", "thrift://hive-metastore:9083")
+    endpoint = os.environ.get("HUDI_TEST_S3_ENDPOINT", "http://minio:9000")
+    bucket = os.environ.get("HUDI_TEST_BUCKET", "test-bucket")
+    database = os.environ.get("HUDI_TEST_DATABASE", "sample_db")
+    spark = (
+        SparkSession.builder.appName("Hudi Hive Metastore Test Fixtures")
+        .config("spark.serializer", "org.apache.spark.serializer.KryoSerializer")
+        .config("spark.sql.shuffle.partitions", "2")
+        .config("spark.sql.warehouse.dir", f"s3a://{bucket}/")
+        .config("spark.hadoop.hive.metastore.uris", metastore)
+        .config("spark.hadoop.fs.s3a.endpoint", endpoint)
+        .config("spark.hadoop.fs.s3a.access.key", os.environ.get("AWS_ACCESS_KEY_ID", "minioadmin"))
+        .config("spark.hadoop.fs.s3a.secret.key", os.environ.get("AWS_SECRET_ACCESS_KEY", "minioadmin"))
+        .config("spark.hadoop.fs.s3a.path.style.access", "true")
+        .config("spark.hadoop.fs.s3a.connection.ssl.enabled", "false")
+        .config("spark.hadoop.fs.s3a.change.detection.mode", "none")
+        .enableHiveSupport()
+        .getOrCreate()
+    )
+    spark.sparkContext.setLogLevel("WARN")
+    spark.sql(f"CREATE DATABASE IF NOT EXISTS `{database}`")
     for name, table_type in (
         ("events_cow", "COPY_ON_WRITE"),
         ("events_mor", "MERGE_ON_READ"),
     ):
-        location = f"s3a://test-bucket/sample_db.db/{name}"
+        location = f"s3a://{bucket}/{database}.db/{name}"
         options = {
             "hoodie.table.name": name,
             "hoodie.datasource.write.table.type": table_type,
@@ -23,8 +44,8 @@ def main():
             "hoodie.compact.schedule.inline": "false",
             "hoodie.datasource.hive_sync.enable": "true",
             "hoodie.datasource.hive_sync.mode": "hms",
-            "hoodie.datasource.hive_sync.metastore.uris": "thrift://hive-metastore:9083",
-            "hoodie.datasource.hive_sync.database": "sample_db",
+            "hoodie.datasource.hive_sync.metastore.uris": metastore,
+            "hoodie.datasource.hive_sync.database": database,
             "hoodie.datasource.hive_sync.table": name,
             "hoodie.datasource.hive_sync.partition_extractor_class": "org.apache.hudi.hive.NonPartitionedExtractor",
             "hoodie.datasource.hive_sync.skip_ro_suffix": "false",

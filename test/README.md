@@ -45,6 +45,8 @@ These tables test different storage formats, partitioning strategies, and type m
 
 ## Optional Hudi integration test
 
+Build and run Hive Metastore and Hudi with the same DuckDB version. The checked-in DuckDB submodule and distribution workflow target DuckDB v1.5.6, which has a matching Hudi community build.
+
 Start the usual test environment, then seed the Hudi tables with Spark 3.5 and the Hudi bundle. Run the Hudi SQLLogicTest with the same S3 credentials and endpoint available to the Hudi extension's object-store client.
 
 ```sh
@@ -54,7 +56,6 @@ docker compose run --rm --no-deps \
   --entrypoint /opt/spark/bin/spark-submit spark-seeder \
   --packages org.apache.hudi:hudi-spark3.5-bundle_2.12:1.0.2 \
   --master local[2] \
-  --conf spark.serializer=org.apache.spark.serializer.KryoSerializer \
   /opt/spark/work-dir/seed_hudi_data_spark.py
 cd ..
 AWS_ACCESS_KEY_ID=minioadmin AWS_SECRET_ACCESS_KEY=minioadmin AWS_REGION=us-east-1 \
@@ -62,3 +63,5 @@ AWS_ACCESS_KEY_ID=minioadmin AWS_SECRET_ACCESS_KEY=minioadmin AWS_REGION=us-east
   AWS_VIRTUAL_HOSTED_STYLE_REQUEST=false HMS_HUDI_TEST_AVAILABLE=1 \
   ./build/release/test/unittest 'test/sql/hudi/*'
 ```
+
+The seeder defaults to the Compose services and `sample_db`. Set `HMS_URI`, `HUDI_TEST_S3_ENDPOINT`, `HUDI_TEST_BUCKET`, or `HUDI_TEST_DATABASE` in the seeder environment to use another test deployment. The checked-in SQLLogicTest uses `sample_db`.
