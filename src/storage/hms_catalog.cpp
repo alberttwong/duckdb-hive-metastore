@@ -9,6 +9,9 @@
 #include "duckdb/parser/parsed_data/copy_info.hpp"
 #include "duckdb/planner/operator/logical_create_table.hpp"
 #include "duckdb/planner/operator/logical_insert.hpp"
+#include "duckdb/planner/operator/logical_delete.hpp"
+#include "duckdb/planner/operator/logical_update.hpp"
+#include "duckdb/execution/operator/projection/physical_projection.hpp"
 #include "duckdb/storage/database_size.hpp"
 #include "storage/hms_schema_entry.hpp"
 #include "storage/hms_transaction.hpp"
@@ -229,19 +232,17 @@ static string JoinDirAndFile(const string &dir, const string &file) {
 	return dir + "/" + file;
 }
 
-// Build a CopyFunction-backed PhysicalCopyToFile that writes one file per INSERT into the
-// HMS table's storage_location. Used by both PlanInsert and PlanCreateTableAs.
+// Parquet and CSV receive one output file. Hudi receives its table root and commits the statement itself.
 static PhysicalOperator &PlanHMSWrite(ClientContext &context, PhysicalPlanGenerator &planner, HMSTableEntry &hms_table,
                                       PhysicalOperator &child_plan, const vector<LogicalType> &output_types,
-                                      idx_t estimated_cardinality) {
+                                      idx_t estimated_cardinality, const string &hudi_operation = "",
+                                      vector<Identifier> column_names = {}) {
 	if (!hms_table.table_data) {
 		throw InternalException("HMS table '%s' has no metadata", hms_table.name);
 	}
 	if (!hms_table.table_data->partition_keys.empty()) {
-		throw NotImplementedException(
-		    "INSERT into partitioned HMS tables is not yet supported (table '%s'). Drop partition keys or use a "
-		    "non-partitioned table.",
-		    hms_table.name);
+		throw NotImplementedException("Writing partitioned HMS tables is not yet supported (table '%s').",
+		                              hms_table.name);
 	}
 	// Refuse writes when the HMS-stored location is empty: `JoinDirAndFile("", "data_<uuid>.…")`
 	// would yield a relative filename and INSERT would silently write to the DuckDB process cwd.
@@ -251,6 +252,9 @@ static PhysicalOperator &PlanHMSWrite(ClientContext &context, PhysicalPlanGenera
 	}
 
 	auto format_result = hms::FormatDetector::Detect(*hms_table.table_data);
+	if (!hudi_operation.empty() && !format_result.IsHudi()) {
+		throw NotImplementedException("UPDATE and DELETE on HMS are supported for Hudi tables");
+	}
 	string format_name;
 	if (format_result.IsHudi()) {
 		format_name = hms::format::HUDI;
@@ -284,13 +288,14 @@ static PhysicalOperator &PlanHMSWrite(ClientContext &context, PhysicalPlanGenera
 		throw NotImplementedException("COPY function '%s' does not support catalog writes", format_name);
 	}
 
-	// Collect column names and types from the table definition (physical columns only).
-	vector<Identifier> column_names;
 	vector<LogicalType> column_types;
-	auto &columns = hms_table.GetColumns();
-	for (auto &col : columns.Physical()) {
-		column_names.push_back(col.Name());
-		column_types.push_back(col.Type());
+	if (hudi_operation.empty()) {
+		for (const auto &column : hms_table.GetColumns().Physical()) {
+			column_names.push_back(column.Name());
+			column_types.push_back(column.Type());
+		}
+	} else {
+		column_types = child_plan.GetTypes();
 	}
 
 	auto copy_info = make_uniq<CopyInfo>();
@@ -324,6 +329,11 @@ static PhysicalOperator &PlanHMSWrite(ClientContext &context, PhysicalPlanGenera
 		// read-optimized registrations. The writer checks the actual layout.
 		copy_info->options["hms_copy_on_write_only"] = {
 		    Value::BOOLEAN(hms_table.table_data->input_format == hms::storage_format::HUDI_PARQUET_INPUT)};
+		if (!hudi_operation.empty()) {
+			auto binding = HMSTransaction::Get(context, hms_table.catalog).GetHudiWriteBinding(hms_table);
+			copy_info->options["hms_operation"] = {Value(hudi_operation)};
+			copy_info->options["hms_snapshot"] = {Value(binding.snapshot)};
+		}
 	}
 	auto bind_data = function.copy_to_bind(context, bind_input, column_names, column_types);
 
@@ -418,16 +428,59 @@ PhysicalOperator &HMSCatalog::PlanCreateTableAs(ClientContext &context, Physical
 
 PhysicalOperator &HMSCatalog::PlanDelete(ClientContext &context, PhysicalPlanGenerator &planner, LogicalDelete &op,
                                          PhysicalOperator &plan) {
-	throw NotImplementedException("HMSCatalog PlanDelete");
+	if (op.return_chunk) {
+		throw NotImplementedException("DELETE RETURNING is not supported on HMS tables");
+	}
+	auto &table = op.table.Cast<HMSTableEntry>();
+	if (!table.table_data || !hms::FormatDetector::Detect(*table.table_data).IsHudi()) {
+		throw NotImplementedException("DELETE on HMS is supported for Hudi tables");
+	}
+	vector<unique_ptr<Expression>> expressions;
+	expressions.push_back(op.expressions.at(0)->Copy());
+	auto &input = planner.Make<PhysicalProjection>(vector<LogicalType> {LogicalType::VARCHAR}, std::move(expressions),
+	                                               plan.estimated_cardinality);
+	input.children.push_back(plan);
+	return PlanHMSWrite(context, planner, table, input, op.types, op.estimated_cardinality, "delete", {"record_key"});
 }
 
 PhysicalOperator &HMSCatalog::PlanDelete(ClientContext &context, PhysicalPlanGenerator &planner, LogicalDelete &op) {
-	throw NotImplementedException("HMSCatalog PlanDelete");
+	return Catalog::PlanDelete(context, planner, op);
 }
 
 PhysicalOperator &HMSCatalog::PlanUpdate(ClientContext &context, PhysicalPlanGenerator &planner, LogicalUpdate &op,
                                          PhysicalOperator &plan) {
-	throw NotImplementedException("HMSCatalog PlanUpdate");
+	if (op.return_chunk) {
+		throw NotImplementedException("UPDATE RETURNING is not supported on HMS tables");
+	}
+	auto &table = op.table.Cast<HMSTableEntry>();
+	auto &columns = table.GetColumns();
+	vector<unique_ptr<Expression>> bound_columns(columns.PhysicalColumnCount());
+	for (idx_t i = 0; i < op.columns.size(); i++) {
+		auto index = op.columns[i].index;
+		auto &expression = op.expressions[i];
+		bound_columns[index] = expression->GetExpressionType() == ExpressionType::VALUE_DEFAULT
+		                           ? op.bound_defaults[index]->Copy()
+		                           : expression->Copy();
+	}
+	vector<Identifier> names;
+	vector<LogicalType> types;
+	vector<unique_ptr<Expression>> expressions;
+	for (const auto &column : columns.Physical()) {
+		if (StringUtil::StartsWith(StringUtil::Lower(column.Name().GetIdentifierName()), "_hoodie_")) {
+			continue;
+		}
+		auto &expression = bound_columns[column.Physical().index];
+		if (!expression) {
+			throw InternalException("Hudi UPDATE did not bind a complete data row");
+		}
+		names.push_back(column.Name());
+		types.push_back(column.Type());
+		expressions.push_back(std::move(expression));
+	}
+	auto &input =
+	    planner.Make<PhysicalProjection>(std::move(types), std::move(expressions), plan.estimated_cardinality);
+	input.children.push_back(plan);
+	return PlanHMSWrite(context, planner, table, input, op.types, op.estimated_cardinality, "update", std::move(names));
 }
 
 unique_ptr<LogicalOperator> HMSCatalog::BindCreateIndex(Binder &binder, CreateStatement &stmt, TableCatalogEntry &table,

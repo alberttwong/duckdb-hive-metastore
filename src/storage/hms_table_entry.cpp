@@ -7,6 +7,8 @@
 #include "storage/hms_schema_entry.hpp"
 #include "storage/hms_table_entry.hpp"
 #include "hms_api.hpp"
+#include "hudi_catalog_scan_info.hpp"
+#include "duckdb/planner/operator/logical_update.hpp"
 #include "hms_constants.hpp"
 #include "hms_format_detector.hpp"
 #include "hms_path_utils.hpp"
@@ -241,9 +243,24 @@ optional_ptr<Catalog> HMSTableEntry::GetInternalCatalog() {
 	return internal_attached_database->GetCatalog();
 }
 
-void HMSTableEntry::BindUpdateConstraints(Binder &binder, LogicalGet &, LogicalProjection &, LogicalUpdate &,
-                                          ClientContext &) {
-	throw NotImplementedException("BindUpdateConstraints");
+void HMSTableEntry::BindUpdateConstraints(Binder &, LogicalGet &get, LogicalProjection &projection,
+                                          LogicalUpdate &update, ClientContext &context) {
+	if (!table_data || !hms::FormatDetector::Detect(*table_data).IsHudi()) {
+		throw NotImplementedException("UPDATE on HMS is supported for Hudi tables");
+	}
+	auto binding = HMSTransaction::Get(context, catalog).GetHudiWriteBinding(*this);
+	if (binding.protected_columns.empty()) {
+		throw NotImplementedException("Hudi UPDATE requires a supported record key and ordering layout");
+	}
+	for (auto index : update.columns) {
+		auto &column = GetColumns().GetColumn(index).Name().GetIdentifierName();
+		if (StringUtil::StartsWith(StringUtil::Lower(column), "_hoodie_") ||
+		    std::any_of(binding.protected_columns.begin(), binding.protected_columns.end(),
+		                [&](const string &field) { return StringUtil::CIEquals(field, column); })) {
+			throw BinderException("Hudi UPDATE cannot change metadata, record key or ordering column '%s'", column);
+		}
+	}
+	LogicalUpdate::BindAllColumns(*this, get, projection, update);
 }
 
 //! The location of the first partition the metastore returns, normalized like a table location; empty when the table
@@ -536,6 +553,9 @@ TableFunction HMSTableEntry::GetScanFunction(ClientContext &context, unique_ptr<
 	vector<Identifier> names;
 	TableFunctionRef empty_ref;
 
+	if (format_result.IsHudi() && scan_function.get_bind_info) {
+		scan_function.function_info = make_shared_ptr<HudiCatalogScanInfo>(*this);
+	}
 	BoundTableFunction bound_scan_function(scan_function);
 	TableFunctionBindInput bind_input(inputs, param_map, return_types, names, scan_function.function_info.get(),
 	                                  nullptr, bound_scan_function, empty_ref);
@@ -552,6 +572,22 @@ TableFunction HMSTableEntry::GetScanFunction(ClientContext &context, unique_ptr<
 			if (!StringUtil::CIEquals(names[i].GetIdentifierName(), column.Name().GetIdentifierName()) ||
 			    return_types[i] != column.Type()) {
 				throw BinderException("Hudi schema changed while binding Hive Metastore table '%s'", name);
+			}
+		}
+		if (scan_function.get_bind_info) {
+			TableFunctionGetBindInfoInput bind_info_input(context, result.get());
+			auto info = scan_function.get_bind_info(bind_info_input);
+			auto snapshot = info.options.find("hudi_snapshot");
+			if (snapshot != info.options.end()) {
+				HMSHudiWriteBinding binding;
+				binding.snapshot = snapshot->second.GetValue<string>();
+				auto protected_columns = info.options.find("hudi_write_protected_columns");
+				if (protected_columns != info.options.end()) {
+					for (const auto &field : ListValue::GetChildren(protected_columns->second)) {
+						binding.protected_columns.push_back(field.GetValue<string>());
+					}
+				}
+				HMSTransaction::Get(context, catalog).RecordHudiWriteBinding(*this, std::move(binding));
 			}
 		}
 	}
@@ -572,7 +608,9 @@ TableFunction HMSTableEntry::GetScanFunction(ClientContext &context, unique_ptr<
 }
 
 virtual_column_map_t HMSTableEntry::GetVirtualColumns() const {
-	//! FIXME: requires changes in core to be able to delegate this
+	if (table_data && hms::FormatDetector::Detect(*table_data).IsHudi()) {
+		return {{COLUMN_IDENTIFIER_ROW_ID, TableColumn("rowid", LogicalType::VARCHAR)}};
+	}
 	return TableCatalogEntry::GetVirtualColumns();
 }
 

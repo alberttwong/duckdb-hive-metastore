@@ -75,4 +75,4 @@ python3 test/hudi_hms_write.py \
   --hudi-extension /path/to/hudi.duckdb_extension
 ```
 
-The test appends to the Hive-synced CoW and MoR realtime tables, checks snapshots through both the catalog name and the direct S3 URI, and verifies one completed commit per append. It also checks that empty and oversized inserts, read-only catalog writes, explicit Hudi metadata writes, and writes to the MoR read-optimized alias leave the timeline unchanged.
+The runner inserts, updates, and deletes through the Hive-synced CoW and MoR realtime names. It checks current and historical snapshots via direct S3 reads and verifies one completed commit per mutation. Empty mutations, oversized inserts, writes to read-only names, and attempts to modify protected Hudi fields are checked against the timeline.
