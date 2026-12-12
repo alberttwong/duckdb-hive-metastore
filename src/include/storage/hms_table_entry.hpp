@@ -78,6 +78,9 @@ public:
 	virtual_column_map_t GetVirtualColumns() const override;
 	vector<column_t> GetRowIdColumns() const override;
 
+	static void RequireHudiWriteVersion(ClientContext &context);
+	void RequireUnpartitionedWrite(const char *operation) const;
+
 	void BindUpdateConstraints(Binder &binder, LogicalGet &get, LogicalProjection &proj, LogicalUpdate &update,
 	                           ClientContext &context) override;
 

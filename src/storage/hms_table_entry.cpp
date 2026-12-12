@@ -1,5 +1,8 @@
 #include "duckdb/logging/logger.hpp"
 #include "storage/hms_catalog.hpp"
+
+#include "hudi_catalog_scan_info.hpp"
+#include "duckdb/planner/operator/logical_update.hpp"
 #include "storage/hms_csv_options.hpp"
 #include "storage/hms_multi_file_reader.hpp"
 #include "storage/hms_partition_resolver.hpp"
@@ -16,6 +19,7 @@
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
 #include "duckdb/main/extension_helper.hpp"
+#include "duckdb/main/extension_manager.hpp"
 #include "duckdb/catalog/catalog_entry/table_function_catalog_entry.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "duckdb/common/operator/cast_operators.hpp"
@@ -241,9 +245,62 @@ optional_ptr<Catalog> HMSTableEntry::GetInternalCatalog() {
 	return internal_attached_database->GetCatalog();
 }
 
-void HMSTableEntry::BindUpdateConstraints(Binder &binder, LogicalGet &, LogicalProjection &, LogicalUpdate &,
-                                          ClientContext &) {
-	throw NotImplementedException("BindUpdateConstraints");
+// HMS writes rely on the COPY options and scan bind-info keys that Hudi 0.5.0 introduced.
+void HMSTableEntry::RequireHudiWriteVersion(ClientContext &context) {
+	ExtensionHelper::TryAutoLoadExtension(context, hms::format::HUDI);
+	string version;
+	auto extension = ExtensionManager::Get(context).GetExtensionInfo(hms::format::HUDI);
+	if (extension) {
+		lock_guard<mutex> guard(extension->lock);
+		if (extension->is_loaded && extension->install_info) {
+			version = extension->install_info->version;
+		}
+	}
+
+	// Community builds report a tag such as v0.5.0.
+	const auto start = StringUtil::StartsWith(version, "v") ? 1 : 0;
+	const auto release = version.substr(0, version.find('+')).substr(start);
+	const auto parts = StringUtil::Split(release, ".");
+	uint64_t major, minor, patch;
+	if (parts.size() == 3 && TryCast::Operation(string_t(parts[0]), major, true) &&
+	    TryCast::Operation(string_t(parts[1]), minor, true) && TryCast::Operation(string_t(parts[2]), patch, true) &&
+	    (major > 0 || minor >= 5)) {
+		return;
+	}
+	throw NotImplementedException("Writing Hudi tables through HMS needs hudi 0.5.0 or later (loaded version: %s). "
+	                              "Run FORCE INSTALL hudi FROM community and LOAD hudi in a fresh DuckDB session.",
+	                              version.empty() ? "unavailable" : version);
+}
+
+void HMSTableEntry::RequireUnpartitionedWrite(const char *operation) const {
+	if (!table_data->partition_keys.empty()) {
+		throw NotImplementedException(
+		    "%s partitioned HMS tables is not yet supported (table '%s'). Drop partition keys or use a "
+		    "non-partitioned table.",
+		    operation, name.GetIdentifierName());
+	}
+}
+
+void HMSTableEntry::BindUpdateConstraints(Binder &, LogicalGet &get, LogicalProjection &projection,
+                                          LogicalUpdate &update, ClientContext &context) {
+	if (!table_data || !hms::FormatDetector::Detect(*table_data).IsHudi()) {
+		throw NotImplementedException("UPDATE on HMS is supported only for Hudi tables");
+	}
+	RequireUnpartitionedWrite("Writing");
+	RequireHudiWriteVersion(context);
+	auto binding = HMSTransaction::Get(context, catalog).GetHudiWriteBinding(*this);
+	if (binding.protected_columns.empty()) {
+		throw NotImplementedException("Hudi UPDATE requires a supported record key and ordering layout");
+	}
+	for (auto index : update.columns) {
+		auto &column = GetColumns().GetColumn(index).Name().GetIdentifierName();
+		if (StringUtil::StartsWith(StringUtil::Lower(column), "_hoodie_") ||
+		    std::any_of(binding.protected_columns.begin(), binding.protected_columns.end(),
+		                [&](const string &field) { return StringUtil::CIEquals(field, column); })) {
+			throw BinderException("Hudi UPDATE cannot change metadata, record key or ordering column '%s'", column);
+		}
+	}
+	LogicalUpdate::BindAllColumns(*this, get, projection, update);
 }
 
 //! The location of the first partition the metastore returns, normalized like a table location; empty when the table
@@ -542,13 +599,16 @@ TableFunction HMSTableEntry::GetScanFunction(ClientContext &context, unique_ptr<
 	vector<Identifier> names;
 	TableFunctionRef empty_ref;
 
+	if (format_result.IsHudi() && scan_function.get_bind_info) {
+		scan_function.function_info = make_shared_ptr<HudiCatalogScanInfo>(*this);
+	}
 	BoundTableFunction bound_scan_function(scan_function);
 	bound_scan_function.SetCallArguments(inputs, param_map);
 	TableFunctionBindInput bind_input(inputs, param_map, return_types, names, scan_function.function_info.get(),
 	                                  nullptr, bound_scan_function, empty_ref);
 
 	auto result = scan_function.bind(context, bind_input, return_types, names);
-	// Keep what the bind set on the function: the catalog hands DuckDB a TableFunction, not the bound one
+	// Keep what the bind set on the function before returning the TableFunction.
 	static_cast<BaseTableFunction &>(scan_function) = bound_scan_function; // NOLINT(cppcoreguidelines-slicing)
 	if (format_result.IsHudi()) {
 		constexpr auto schema_changed =
@@ -561,6 +621,22 @@ TableFunction HMSTableEntry::GetScanFunction(ClientContext &context, unique_ptr<
 			auto &column = columns.GetColumn(LogicalIndex(i));
 			if (names[i] != column.Name() || return_types[i] != column.Type()) {
 				throw BinderException(schema_changed, name.GetIdentifierName());
+			}
+		}
+		if (scan_function.get_bind_info) {
+			TableFunctionGetBindInfoInput bind_info_input(context, result.get());
+			auto info = scan_function.get_bind_info(bind_info_input);
+			auto snapshot = info.options.find("hudi_snapshot");
+			if (snapshot != info.options.end()) {
+				HMSHudiWriteBinding binding;
+				binding.snapshot = snapshot->second.GetValue<string>();
+				auto protected_columns = info.options.find("hudi_write_protected_columns");
+				if (protected_columns != info.options.end()) {
+					for (const auto &field : ListValue::GetChildren(protected_columns->second)) {
+						binding.protected_columns.push_back(field.GetValue<string>());
+					}
+				}
+				HMSTransaction::Get(context, catalog).RecordHudiWriteBinding(*this, std::move(binding));
 			}
 		}
 	}
@@ -579,7 +655,9 @@ TableFunction HMSTableEntry::GetScanFunction(ClientContext &context, unique_ptr<
 }
 
 virtual_column_map_t HMSTableEntry::GetVirtualColumns() const {
-	//! FIXME: requires changes in core to be able to delegate this
+	if (table_data && hms::FormatDetector::Detect(*table_data).IsHudi()) {
+		return {{COLUMN_IDENTIFIER_ROW_ID, TableColumn("rowid", LogicalType::VARCHAR)}};
+	}
 	return TableCatalogEntry::GetVirtualColumns();
 }
 

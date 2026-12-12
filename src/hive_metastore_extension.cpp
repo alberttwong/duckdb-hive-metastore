@@ -3,9 +3,21 @@
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/settings.hpp"
 #include "duckdb/parser/parsed_data/attach_info.hpp"
+#include "duckdb/parser/query_node/delete_query_node.hpp"
+#include "duckdb/parser/query_node/update_query_node.hpp"
+#include "duckdb/parser/statement/delete_statement.hpp"
+
+#include "duckdb/parser/statement/explain_statement.hpp"
+#include "duckdb/parser/statement/prepare_statement.hpp"
+#include "duckdb/parser/tableref/basetableref.hpp"
+#include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/planner_extension.hpp"
 #include "duckdb/storage/storage_extension.hpp"
 
+#include "hms_api.hpp"
+#include "hms_format_detector.hpp"
 #include "storage/hms_catalog.hpp"
+#include "storage/hms_table_entry.hpp"
 #include "storage/hms_transaction_manager.hpp"
 #include "hive_metastore_extension.hpp"
 
@@ -98,10 +110,55 @@ public:
 	}
 };
 
+static const TableRef *GetUpdateOrDeleteTarget(const SQLStatement &statement, StatementType &operation) {
+	switch (statement.type) {
+	case StatementType::UPDATE_STATEMENT:
+		operation = statement.type;
+		return statement.Cast<UpdateStatement>().node->table.get();
+	case StatementType::DELETE_STATEMENT:
+		operation = statement.type;
+		return statement.Cast<DeleteStatement>().node->table.get();
+	case StatementType::EXPLAIN_STATEMENT:
+		return GetUpdateOrDeleteTarget(*statement.Cast<ExplainStatement>().stmt, operation);
+	case StatementType::PREPARE_STATEMENT:
+		return GetUpdateOrDeleteTarget(*statement.Cast<PrepareStatement>().statement, operation);
+	default:
+		return nullptr;
+	}
+}
+
+static void CheckHMSMutationTarget(PlannerExtensionInput &input, SQLStatement &statement) {
+	// Older Hudi scans cannot identify their catalog table, so DuckDB rejects UPDATE and DELETE during binding.
+	auto operation = StatementType::INVALID_STATEMENT;
+	auto target = GetUpdateOrDeleteTarget(statement, operation);
+	if (!target || target->type != TableReferenceType::BASE_TABLE) {
+		return;
+	}
+	const auto &table = target->Cast<BaseTableRef>();
+	const auto name = input.binder.BindTableName(table.GetQualifiedName());
+	auto entry =
+	    input.binder.GetCatalogEntry(EntryLookupInfo(CatalogType::TABLE_ENTRY, name), OnEntryNotFound::RETURN_NULL);
+	if (!entry || entry->type != CatalogType::TABLE_ENTRY ||
+	    entry->ParentCatalog().GetCatalogType() != "hive_metastore") {
+		return;
+	}
+	const auto &hms_table = entry->Cast<HMSTableEntry>();
+	const auto is_hudi = hms_table.table_data && hms::FormatDetector::Detect(*hms_table.table_data).IsHudi();
+	if (operation == StatementType::UPDATE_STATEMENT && !is_hudi) {
+		throw NotImplementedException("UPDATE on HMS is supported only for Hudi tables");
+	}
+	if (is_hudi) {
+		HMSTableEntry::RequireHudiWriteVersion(input.context);
+	}
+}
+
 static void LoadInternal(ExtensionLoader &loader) {
 	auto &config = DBConfig::GetConfig(loader.GetDatabaseInstance());
 	StorageExtension::Register(config, "hive_metastore", make_uniq<HiveMetastoreStorageExtension>());
 	StorageExtension::Register(config, "hms_catalog", make_uniq<HiveMetastoreStorageExtension>());
+	PlannerExtension planner;
+	planner.pre_bind_function = CheckHMSMutationTarget;
+	PlannerExtension::Register(config, std::move(planner));
 	loader.RegisterFunction(HMSClearCacheFunction());
 }
 
